@@ -54,6 +54,8 @@ local opts = {
 -- Whether this session's agent is working, seeded from the session read and
 -- kept current by SessionStatusChanged. Only "working" fades the rule.
 local working = {}
+-- Whether this session waits on a prompt or form, kept by SessionStatusChanged.
+local needs_input = {}
 -- How far the rule fades toward the background while the agent works.
 local DIM_FACTOR = 0.47
 -- The color is remembered per session id in session_colors.json: /color
@@ -138,45 +140,30 @@ local cache = {}
 -- event for the focused tab (a reset or a load swaps the id in place).
 local cur_id
 
--- session id -> { [task id] = status }. A subagent counts as running while
--- its status is "working"; a plugin task between prompts is "idle".
-local tasks = {}
-
-local function running_count(task_statuses)
-  local n = 0
-  for _, status in pairs(task_statuses or {}) do
-    if status == "working" then
-      n = n + 1
-    end
-  end
-  return n
-end
-
-local function running_tasks(sid)
-  return running_count(tasks[sid])
-end
-
--- The same braille spinner the status bar runs, one frame per repaint
--- while a task works, stopped as soon as none does.
-local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
-local SPINNER_MS = 120
-local spin = { frame = 1, timer = nil }
-local spin_start -- forward declaration; render_bar re-arms it
-
-local function spin_stop()
-  if spin.timer then
-    spin.timer:stop()
-    spin.timer = nil
-  end
-end
+-- session id -> the chat on screen. Absent means "main".
+local focused_tasks = {}
 
 local function bar_label(title)
-  local label = "[" .. short_title(title, MAX_CELLS) .. "]"
-  local running = running_tasks(cur_id)
-  if running > 0 then
-    label = label .. " " .. SPINNER_FRAMES[spin.frame] .. " " .. running
-  end
-  return label
+  return "[" .. short_title(title, MAX_CELLS) .. "]"
+end
+
+local function focused_task(sid)
+  return focused_tasks[sid] or "main"
+end
+
+-- Only the main chat always keeps its input box. A finished or moved call
+-- draws the "esc back" hint. A running subagent still has a box, so its
+-- tab loses the bar too, since the host gives no signal for the box.
+local function focused_chat_takes_messages()
+  return focused_task(cur_id) == "main"
+end
+
+local function bar_wanted()
+  local e = cur_id and cache[cur_id]
+  local title = e and e.title
+  return title and title ~= "" and title ~= "New session"
+    and not needs_input[cur_id]
+    and focused_chat_takes_messages()
 end
 
 local function entry(sid)
@@ -284,8 +271,7 @@ local function label_width(label)
   return maki.ui.display_width(label) + 1
 end
 
--- The window follows the label: a badge appearing, a count reaching two
--- digits, a longer name. A spinner frame is one cell, so it never patches.
+-- The window follows the label when the title changes width.
 local bar_width
 local function fit_width(win, label)
   local width = label_width(label)
@@ -301,16 +287,11 @@ local function fit_width(win, label)
 end
 
 local function render_bar()
-  if running_tasks(cur_id) > 0 then
-    spin_start()
-  else
-    spin_stop()
-  end
   local e = cur_id and cache[cur_id]
   local title = e and e.title
   local cwd = e and e.cwd
   apply_border_style(rule_style())
-  local show_bar = e and title and title ~= "" and title ~= "New session"
+  local show_bar = bar_wanted()
 
   -- terminal window title follows the session name and cwd; untruncated,
   -- and shown for any real title, user-set or auto-generated.
@@ -372,19 +353,6 @@ local function render_bar()
   end
 end
 
--- One frame per tick while a task runs; render_bar re-arms the timer, so
--- the animation dies with the last running task and never outlives the
--- bar it was started for.
-spin_start = function()
-  if spin.timer == nil then
-    spin.timer = maki.defer_fn(function()
-      spin.timer = nil
-      spin.frame = spin.frame % #SPINNER_FRAMES + 1
-      guard(render_bar, "spin")
-    end, SPINNER_MS)
-  end
-end
-
 -- --------------------------------------------------------------- events ----
 
 -- First sight of a session: read it once. A title set before this run (a
@@ -400,23 +368,25 @@ local function seed(sid)
   if snap then
     e.seeded = true
     working[sid] = snap.status == "working"
+    needs_input[sid] = snap.status == "needs_input"
     if snap.title and snap.title ~= "" then
       e.title = snap.title
     end
     if snap.cwd and snap.cwd ~= "" then
       e.cwd = snap.cwd
     end
-    -- A reload inside a turn replays no task event, so seed the live tasks.
-    local list = maki.task.list()
-    local t = {}
-    for _, row in ipairs(list or {}) do
-      if row.id and row.status then
-        t[row.id] = row.status
-      end
-    end
-    tasks[sid] = t
   elseif err and err ~= "no interactive UI attached" then
     maki.log.error(PLUGIN .. ": session read: " .. tostring(err))
+  end
+end
+
+local function sync_focused_task(sid)
+  focused_tasks[sid] = "main"
+  for _, row in ipairs(maki.task.list() or {}) do
+    if row.focused and row.id then
+      focused_tasks[sid] = row.id
+      return
+    end
   end
 end
 
@@ -446,6 +416,7 @@ maki.api.create_autocmd({
     else
       -- A tab taking focus may hold a title this run never heard about.
       seed(d.session_id)
+      sync_focused_task(d.session_id)
       -- the borders follow the focused session's saved color
       apply_session_color(d.session_id)
       render_bar()
@@ -453,35 +424,15 @@ maki.api.create_autocmd({
   end,
 })
 
--- Tasks a subagent starts or finishes, and the stop that can come in the
--- same frame. The badge counts them, so a changed task repaints the bar.
-maki.api.create_autocmd("TaskStatusChanged", {
+maki.api.create_autocmd("TaskFocusChanged", {
   callback = function(ev)
     local d = ev.data or {}
-    if not d.session_id or not d.id then
+    if not d.session_id then
       return
     end
-    local t = tasks[d.session_id] or {}
-    tasks[d.session_id] = t
-    if d.status == "done" or d.status == "error" or d.status == "cancelled" then
-      t[d.id] = nil
-    else
-      t[d.id] = d.status
-    end
+    focused_tasks[d.session_id] = d.id or "main"
     if d.session_id == cur_id then
-      guard(render_bar, "task render")
-    end
-  end,
-})
-
-maki.api.create_autocmd("TaskStopped", {
-  callback = function(ev)
-    local d = ev.data or {}
-    if d.session_id and d.id and tasks[d.session_id] then
-      tasks[d.session_id][d.id] = nil
-      if d.session_id == cur_id then
-        guard(render_bar, "task render")
-      end
+      guard(render_bar, "task focus render")
     end
   end,
 })
@@ -489,8 +440,9 @@ maki.api.create_autocmd("TaskStopped", {
 maki.api.create_autocmd({ "SessionReset", "SessionEnd" }, {
   callback = function(ev)
     local sid = (ev.data or {}).session_id or ""
-    tasks[sid] = nil
     working[sid] = nil
+    needs_input[sid] = nil
+    focused_tasks[sid] = nil
   end,
 })
 
@@ -504,8 +456,10 @@ maki.api.create_autocmd("SessionStatusChanged", {
       return
     end
     working[d.session_id] = d.status == "working"
+    needs_input[d.session_id] = d.status == "needs_input"
     if d.session_id == cur_id then
       apply_border_style(rule_style())
+      render_bar()
     end
   end,
 })
@@ -528,8 +482,7 @@ watch_close = function(win)
       if not ev or ev.type == "close" then
         bar_win = nil
         bar_buf = nil
-        local e = cur_id and cache[cur_id]
-        local wanted = e and e.title and e.title ~= "" and e.title ~= "New session"
+        local wanted = bar_wanted()
         local now = os.time()
         if now - last_reopen > REOPEN_WINDOW_S then
           reopens = 0
@@ -910,6 +863,7 @@ maki.defer_fn(function()
     if sid and sid ~= "" then
       cur_id = sid
       seed(sid)
+      sync_focused_task(sid)
       apply_session_color(sid)
     end
   end
@@ -930,7 +884,6 @@ return {
     color_row = color_row,
     valid_saved_color = valid_saved_color,
     sanitize_colors = sanitize_colors,
-    running_count = running_count,
     fade = fade,
     label_width = label_width,
   },

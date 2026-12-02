@@ -142,12 +142,4 @@ cases.color_row_paints_the_selected_row_in_its_own_color = function(check)
   check.eq(plain[1][2], "selected", "a row with no color keeps the selection style")
 end
 
-cases.running_count_counts_only_working_tasks = function(check)
-  check.eq(t.running_count(nil), 0)
-  check.eq(t.running_count({}), 0)
-  check.eq(t.running_count({ a = "working" }), 1)
-  check.eq(t.running_count({ a = "working", b = "working", c = "idle" }), 2)
-  check.eq(t.running_count({ a = "done", b = "error", c = "cancelled" }), 0)
-end
-
 return { cases = cases, name = "session_bar" }

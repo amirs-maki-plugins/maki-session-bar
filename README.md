@@ -23,8 +23,6 @@ only as wide as the label.
 - The color is remembered per session id in
   `~/.local/state/maki/session_colors.json`, so a session restored after a
   restart comes back with the color it left with.
-- While subagents or background tasks of the session run, a spinner and
-  their count follow the title: `[my refactoring] ⠋ 2`.
 - The terminal window title follows the session name and cwd.
 
 ## Install
