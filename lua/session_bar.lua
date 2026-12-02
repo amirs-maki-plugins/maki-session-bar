@@ -47,6 +47,32 @@ local PICKER_MIN_GAP = 2
 local PICKER_CHROME = 2
 local NO_MATCHES = "  (no matches)"
 
+local AUTO_COLOR_OFF = "off"
+local AUTO_COLOR_HERDR = "herdr"
+local AUTO_COLOR_ALWAYS = "always"
+
+local config = maki.api.register_options({
+  auto_color = {
+    default = AUTO_COLOR_OFF,
+    desc = 'Color each session automatically: "off", "herdr" (only inside Herdr), or "always".',
+  },
+})
+
+local AUTO_COLOR = config.auto_color
+if AUTO_COLOR ~= AUTO_COLOR_OFF and AUTO_COLOR ~= AUTO_COLOR_HERDR and AUTO_COLOR ~= AUTO_COLOR_ALWAYS then
+  maki.log.error(PLUGIN .. ": unknown auto_color " .. tostring(AUTO_COLOR) .. ", using off")
+  AUTO_COLOR = AUTO_COLOR_OFF
+end
+
+local uv = maki.uv
+local herdr_pane = uv.os_getenv("HERDR_PANE_ID")
+local herdr_socket = uv.os_getenv("HERDR_SOCKET_PATH") or ""
+local herdr_tab = uv.os_getenv("HERDR_TAB_ID") or ""
+local herdr_bin = uv.os_getenv("HERDR_BIN_PATH")
+local in_herdr = uv.os_getenv("HERDR_ENV") == "1" and herdr_pane ~= nil and herdr_pane ~= ""
+local auto_enabled = AUTO_COLOR == AUTO_COLOR_ALWAYS or (AUTO_COLOR == AUTO_COLOR_HERDR and in_herdr)
+local auto_pane = in_herdr and herdr_pane or nil
+
 local opts = {
   name_color = nil, -- nil = the theme's own border color
 }
@@ -131,6 +157,8 @@ local last_win_title
 local apply_border_style -- forward declaration; defined in the colors section
 local rule_style -- forward declaration; defined in the colors section
 local apply_session_color -- forward declaration; defined in the colors section
+local auto_color_for -- forward declaration; defined in the auto color section
+local record_pane -- forward declaration; defined in the auto color section
 local watch_close -- forward declaration; defined in the events section
 
 -- What the bar knows about each session: { title, cwd } keyed by session
@@ -378,6 +406,11 @@ local function seed(sid)
   elseif err and err ~= "no interactive UI attached" then
     maki.log.error(PLUGIN .. ": session read: " .. tostring(err))
   end
+  if auto_enabled then
+    guard(function()
+      auto_color_for(sid)
+    end, "auto color")
+  end
 end
 
 local function sync_focused_task(sid)
@@ -569,11 +602,299 @@ local function persist_color(sid, value)
   end
 end
 
+-- --------------------------------------------------------- auto color ----
+-- A new session takes the next pool color no live pane in this Herdr server
+-- holds. The pane registry keeps those colors across processes: each maki
+-- writes its own pane's entry, and only panes `herdr pane list` still reports
+-- count as taken, so a closed pane never blocks a color.
+
+local REGISTRY_FILE_NAME = "session_bar_panes.json"
+local HERDR_LIST_TIMEOUT_MS = 500
+local U32 = 4294967296
+local FNV_OFFSET = 2166136261
+local FNV_PRIME = 16777619
+
+local function mul32(h, prime)
+  local lo = h % 65536
+  local hi = (h - lo) / 65536
+  return ((lo * prime) % U32 + (hi * prime % 65536) * 65536) % U32
+end
+
+local function fnv1a32(text)
+  local h = FNV_OFFSET
+  for i = 1, #text do
+    h = bit32.bxor(h, text:byte(i))
+    h = mul32(h, FNV_PRIME)
+  end
+  return h
+end
+
+local state_dir = maki.env.state_dir and maki.env.state_dir()
+local REGISTRY_FILE = state_dir and (state_dir .. "/" .. REGISTRY_FILE_NAME) or nil
+local server_id = string.format("%08x", fnv1a32(herdr_socket))
+
+local panes, panes_loaded
+
+local function valid_pane_entry(entry)
+  return type(entry) == "table"
+    and type(entry.server) == "string"
+    and type(entry.tab) == "string"
+    and type(entry.session) == "string"
+    and type(entry.color) == "string"
+    and entry.color:match("^#%x%x%x%x%x%x$") ~= nil
+end
+
+local function load_panes()
+  if panes_loaded then
+    return panes
+  end
+  panes_loaded = true
+  panes = {}
+  if not REGISTRY_FILE then
+    return panes
+  end
+  local text = maki.fs.read(REGISTRY_FILE)
+  if not text or text == "" then
+    return panes
+  end
+  local t, err = maki.json.decode(text)
+  if type(t) ~= "table" then
+    if err then
+      maki.log.error(PLUGIN .. ": panes file: " .. tostring(err))
+    end
+    return panes
+  end
+  for pane, entry in pairs(t) do
+    if type(pane) == "string" and valid_pane_entry(entry) then
+      panes[pane] = entry
+    end
+  end
+  return panes
+end
+
+local function prune_into(registry, server, live)
+  local removed = {}
+  if not live then
+    return removed
+  end
+  for pane, entry in pairs(registry) do
+    if entry.server == server and not live[pane] then
+      registry[pane] = nil
+      removed[#removed + 1] = pane
+    end
+  end
+  return removed
+end
+
+local function write_panes(live)
+  if not REGISTRY_FILE then
+    return
+  end
+  load_panes()
+  prune_into(panes, server_id, live)
+  local s, err = maki.json.encode(panes)
+  if not s then
+    maki.log.error(PLUGIN .. ": encode panes: " .. tostring(err))
+    return
+  end
+  local ok, werr = maki.fs.write(REGISTRY_FILE, s)
+  if not ok then
+    maki.log.error(PLUGIN .. ": write panes: " .. tostring(werr))
+  end
+end
+
+local function reload_panes()
+  panes_loaded = false
+  return load_panes()
+end
+
+-- Pane ids `herdr pane list` still reports, or nil when herdr cannot answer.
+local function live_panes()
+  if not herdr_bin or herdr_bin == "" then
+    return nil
+  end
+  local id, err = maki.fn.jobstart({ herdr_bin, "pane", "list" }, { stderr = false, tail = 200 })
+  if not id then
+    maki.log.warn(PLUGIN .. ": herdr pane list: " .. tostring(err))
+    return nil
+  end
+  local result, werr = maki.fn.jobwait(id, HERDR_LIST_TIMEOUT_MS)
+  if not result then
+    maki.fn.jobstop(id)
+    maki.log.warn(PLUGIN .. ": herdr pane list: " .. tostring(werr))
+    return nil
+  end
+  if result.exit_code ~= 0 then
+    maki.log.warn(PLUGIN .. ": herdr pane list exited " .. tostring(result.exit_code))
+    return nil
+  end
+  local data = maki.json.decode(result.stdout)
+  local rows = data and data.result and data.result.panes
+  if type(rows) ~= "table" then
+    maki.log.warn(PLUGIN .. ": herdr pane list: unexpected output")
+    return nil
+  end
+  local live = {}
+  for _, row in ipairs(rows) do
+    if type(row) == "table" and type(row.pane_id) == "string" then
+      live[row.pane_id] = true
+    end
+  end
+  return live
+end
+
+local function taken_from(registry, server, live, tab, skip_pane)
+  local taken = {}
+  if not live then
+    return taken
+  end
+  for pane, entry in pairs(registry) do
+    if pane ~= skip_pane
+      and entry.server == server
+      and live[pane]
+      and (tab == nil or entry.tab == tab)
+    then
+      taken[entry.color] = true
+    end
+  end
+  return taken
+end
+
+local function taken_colors(live, tab, skip_pane)
+  return taken_from(load_panes(), server_id, live, tab, skip_pane)
+end
+
+local function first_free(pool, index, taken)
+  for offset = 0, #pool - 1 do
+    local color = pool[(index - 1 + offset) % #pool + 1]
+    if not taken[color] then
+      return color
+    end
+  end
+  return nil
+end
+
+local function pick_auto_color(pool, seed, taken, tab_taken)
+  if #pool == 0 then
+    return nil
+  end
+  local index = fnv1a32(seed) % #pool + 1
+  local choice = first_free(pool, index, taken)
+  if not choice then
+    choice = first_free(pool, index, tab_taken)
+  end
+  if not choice then
+    choice = pool[index]
+  end
+  return choice, index
+end
+
+local function auto_pick(args)
+  if type(args.sid) ~= "string" or args.sid == "" then
+    return nil
+  end
+  if args.saved and args.saved[args.sid] ~= nil then
+    return nil
+  end
+  return (pick_auto_color(args.pool, args.seed, args.taken or {}, args.tab_taken or {}))
+end
+
+-- Another process can claim the same color between our read and our write.
+-- Re-read the registry once and move to a free color if a live pane took it.
+local function reroll(sid, pane, live, pool, index)
+  if not live then
+    return nil
+  end
+  reload_panes()
+  local mine = panes[pane]
+  if not mine then
+    return nil
+  end
+  for other, entry in pairs(panes) do
+    if other ~= pane and entry.server == server_id and live[other] and entry.color == mine.color then
+      local taken = taken_colors(live, nil, pane)
+      local replacement = first_free(pool, index, taken)
+      if not replacement or replacement == mine.color then
+        return nil
+      end
+      mine.color = replacement
+      mine.ts = os.time()
+      persist_color(sid, replacement)
+      write_panes(live)
+      return replacement
+    end
+  end
+  return nil
+end
+
+-- Keep this pane's registry entry in step with the focused session's color,
+-- so other panes treat it as taken.
+record_pane = function(sid, color)
+  if not auto_enabled or not auto_pane or not sid then
+    return
+  end
+  load_panes()
+  local current = panes[auto_pane]
+  if type(color) == "string" and color:match("^#%x%x%x%x%x%x$") then
+    if current
+      and current.server == server_id
+      and current.tab == herdr_tab
+      and current.session == sid
+      and current.color == color
+    then
+      return
+    end
+    panes[auto_pane] = { server = server_id, tab = herdr_tab, session = sid, color = color, ts = os.time() }
+  elseif not current then
+    return
+  else
+    panes[auto_pane] = nil
+  end
+  write_panes(nil)
+end
+
+auto_color_for = function(sid)
+  if not auto_enabled or type(sid) ~= "string" or sid == "" then
+    return nil
+  end
+  local saved = load_colors()
+  if saved[sid] ~= nil then
+    return nil
+  end
+  local pool = swatches.color_pool()
+  if #pool == 0 then
+    return nil
+  end
+  local live = auto_pane and live_panes() or nil
+  local seed = auto_pane and (auto_pane .. ":" .. sid) or sid
+  local choice = auto_pick({
+    sid = sid,
+    saved = saved,
+    pool = pool,
+    seed = seed,
+    taken = auto_pane and taken_colors(live, nil, auto_pane) or {},
+    tab_taken = auto_pane and taken_colors(live, herdr_tab, auto_pane) or {},
+  })
+  if not choice then
+    return nil
+  end
+  persist_color(sid, choice)
+  if auto_pane then
+    load_panes()
+    panes[auto_pane] = { server = server_id, tab = herdr_tab, session = sid, color = choice, ts = os.time() }
+    write_panes(live)
+    local index = fnv1a32(seed) % #pool + 1
+    choice = reroll(sid, auto_pane, live, pool, index) or choice
+  end
+  return choice
+end
+
 -- The focused session's color: nil means the theme's own. Skipped when
 -- the wanted color is already on screen, so a focus event never churns
 -- the theme.
 apply_session_color = function(sid)
   local c = sid and load_colors()[sid] or nil
+  record_pane(sid, c)
   if c == opts.name_color then
     return
   end
@@ -679,6 +1000,7 @@ local function set_color(value)
   opts.name_color = c
   apply_border_style(rule_style())
   persist_color(cur_id, c)
+  record_pane(cur_id, c)
   guard(render_bar, "render")
 end
 
@@ -812,7 +1134,8 @@ local function pick_color()
       -- "default (theme)": same as reset
       opts.name_color = nil
       apply_border_style(rule_style())
-      persist_color(cur_id, nil)
+      persist_color(cur_id, "default")
+      record_pane(cur_id, nil)
       guard(render_bar, "render")
       return
     end
@@ -838,7 +1161,8 @@ if CAN_PAINT then
       if cmd == "reset" then
         opts.name_color = nil
         apply_border_style(rule_style())
-        persist_color(cur_id, nil)
+        persist_color(cur_id, "default")
+        record_pane(cur_id, nil)
         guard(render_bar, "render")
         return
       end
@@ -886,5 +1210,10 @@ return {
     sanitize_colors = sanitize_colors,
     fade = fade,
     label_width = label_width,
+    fnv1a32 = fnv1a32,
+    pick_auto_color = pick_auto_color,
+    auto_pick = auto_pick,
+    taken_from = taken_from,
+    prune_into = prune_into,
   },
 }

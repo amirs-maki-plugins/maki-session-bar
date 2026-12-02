@@ -123,6 +123,97 @@ cases.filter_rows_matches_every_word_in_any_order = function(check)
   check.eq(#t.filter_rows(rows, "the"), 1, "a match inside the label counts")
 end
 
+local POOL = { "#111111", "#222222", "#333333", "#444444" }
+
+local function taken(values)
+  local out = {}
+  for _, color in ipairs(values) do
+    out[color] = true
+  end
+  return out
+end
+
+cases.hash_index_is_stable_and_spreads = function(check)
+  check.eq(t.fnv1a32("w8:pA:sid"), t.fnv1a32("w8:pA:sid"), "the same seed hashes the same")
+  local buckets = {}
+  for i = 1, 100 do
+    buckets[t.fnv1a32("w8:pA:sid" .. i) % #POOL + 1] = true
+  end
+  local distinct = 0
+  for _ in pairs(buckets) do
+    distinct = distinct + 1
+  end
+  check.is(distinct > 1, true, "100 seeds land in more than one pool slot")
+end
+
+cases.taken_colors_ignore_dead_panes = function(check)
+  local registry = {
+    live = { server = "s", tab = "w8:t1", session = "a", color = "#111111" },
+    dead = { server = "s", tab = "w8:t2", session = "b", color = "#222222" },
+  }
+  local live = { live = true }
+  local colors = t.taken_from(registry, "s", live, nil, "w8:pA")
+  check.eq(colors["#111111"], true, "a live pane's color is taken")
+  check.eq(colors["#222222"], nil, "a dead pane's color is free")
+end
+
+cases.every_color_taken_falls_back_to_the_tab_free_choice = function(check)
+  local all = taken(POOL)
+  local tab_taken = taken({ POOL[1], POOL[2], POOL[3] })
+  check.eq(t.pick_auto_color(POOL, "seed", all, tab_taken), POOL[4],
+    "with every color taken, pick one no pane in the tab holds")
+end
+
+cases.a_full_tab_may_repeat_a_color = function(check)
+  local all = taken(POOL)
+  local choice = t.pick_auto_color(POOL, "seed", all, all)
+  check.eq(choice, POOL[t.fnv1a32("seed") % #POOL + 1],
+    "a tab with more panes than colors reuses the hash pick")
+end
+
+cases.a_new_session_in_the_same_pane_can_change_color = function(check)
+  local first = t.pick_auto_color(POOL, "w8:pA:sid1", {}, {})
+  local other
+  for i = 2, 100 do
+    local choice = t.pick_auto_color(POOL, "w8:pA:sid" .. i, {}, {})
+    if choice ~= first then
+      other = choice
+      break
+    end
+  end
+  check.is(other ~= nil, true, "a new session id can hash to a different color")
+end
+
+cases.a_saved_entry_blocks_assignment = function(check)
+  local saved = { manual = "#111111", reset = "default" }
+  local function pick(sid)
+    return t.auto_pick({ sid = sid, saved = saved, pool = POOL, seed = sid, taken = {}, tab_taken = {} })
+  end
+  check.eq(pick("manual"), nil, "a manual color wins")
+  check.eq(pick("reset"), nil, "\"default\" is still a saved entry")
+  check.is(pick("fresh") ~= nil, true, "a session with no entry is assigned")
+end
+
+cases.prune_drops_panes_missing_from_the_live_list = function(check)
+  local registry = {
+    live = { server = "s" },
+    dead = { server = "s" },
+    elsewhere = { server = "other" },
+  }
+  local removed = t.prune_into(registry, "s", { live = true })
+  check.is(registry.live ~= nil, true, "a live pane stays")
+  check.eq(registry.dead, nil, "a pane herdr no longer reports is pruned")
+  check.is(registry.elsewhere ~= nil, true, "another server's entry is left alone")
+  check.eq(#removed, 1)
+end
+
+cases.a_failed_herdr_list_falls_back_to_the_hash_pick = function(check)
+  local registry = { p1 = { server = "s", tab = "t", session = "a", color = "#111111" } }
+  local colors = t.taken_from(registry, "s", nil, nil, "p2")
+  check.eq(next(colors), nil, "no live list means no taken filter")
+  check.eq(t.pick_auto_color(POOL, "seed", colors, {}), POOL[t.fnv1a32("seed") % #POOL + 1])
+end
+
 cases.color_row_paints_the_selected_row_in_its_own_color = function(check)
   local row = { label = "red", value = "#ff0000", hex = "#ff0000" }
   local width = 30

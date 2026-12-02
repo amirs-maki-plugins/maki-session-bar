@@ -4,6 +4,12 @@ min_maki_version = "0.7.0"
 # maki.session.read seeds the title and cwd of a session first seen this run.
 session_read = true
 # The per-session color the /color command picks is kept in
-# ~/.local/state/maki/session_colors.json.
+# ~/.local/state/maki/session_colors.json, and the live-pane color registry
+# used for automatic colors is kept next to it.
 fs_read = true
 fs_write = true
+# The live-pane registry is built from `herdr pane list`, which runs the
+# herdr binary from HERDR_BIN_PATH.
+run = true
+# Herdr detection reads HERDR_PANE_ID and the other HERDR_* variables.
+env = true
